@@ -1,8 +1,10 @@
-name: Alpaca Trader
+name: Stock Trading Bot
 
 on:
   schedule:
-    - cron: "0 21 * * 1-5"
+    # 22:30 UTC = 5:30 PM EST / 6:30 PM EDT
+    - cron: "30 22 * * 1-5"
+
   workflow_dispatch:
 
 jobs:
@@ -13,25 +15,45 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies
         run: |
-          pip install pandas
-          pip install scikit-learn
-          pip install matplotlib
-          pip install alpaca-py
+          python -m pip install --upgrade pip
+          pip install pandas numpy scikit-learn matplotlib joblib alpaca-py
 
-      - name: Build regression dataset
+      - name: Check source database
+        run: |
+          if [ ! -f model_data.db ]; then
+            echo "model_data.db was not found."
+            exit 1
+          fi
+
+      - name: Build regression datasets
         run: |
           python linear_regression.py
 
-      - name: Run trading bot
+      - name: Train linear regression model
+        run: |
+          python train_model.py
+
+      - name: Execute paper trades
         env:
-          API_KEY: ${{ secrets.API_KEY }}
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
+          APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
         run: |
           python trade.py
+
+      - name: Upload model and charts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-model-results
+          path: |
+            linear_regression_model.joblib
+            actual_vs_predicted.png
+            feature_coefficients.png
+          if-no-files-found: ignore
