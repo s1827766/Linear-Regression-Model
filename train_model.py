@@ -1,120 +1,240 @@
 import sqlite3
+import joblib
+import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
 from sklearn.linear_model import LinearRegression
-from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+)
 
-conn = sqlite3.connect("regression_data.db")
+DATABASE = "regression_data.db"
+MODEL_FILE = "linear_regression_model.joblib"
 
-train_df = pd.read_sql_query("SELECT * FROM training_examples", conn)
-test_df = pd.read_sql_query("SELECT * FROM testing_examples", conn)
-
-conn.close()
-# X_train = train_df[
-#     ["ma5", "ma10", "ma20", "ma50", "return_1", "return_3", "return_6", "volatility"]
-# ]
-
-features = [
+FEATURES = [
     "ma5_ratio",
     "ma10_ratio",
     "ma20_ratio",
     "ma50_ratio",
     "return_1",
+    "return_2",
     "return_3",
+    "return_5",
     "return_6",
-    "volatility",
+    "return_10",
+    "volatility_5",
+    "volatility_10",
+    "volatility_20",
     "volume_change",
+    "volume_ratio",
+    "momentum_acceleration",
 ]
 
-corrs = train_df[features + ["future_return"]].corr()["future_return"]
-
-print("\nCorrelations with future_return")
-print(corrs.sort_values(key=abs, ascending=False))
-
-X_train = train_df[features]
-X_test = test_df[features]
-y_train = train_df["future_return"]
-
-# X_test = test_df[["return_1", "return_3", "return_6"]]
-y_test = test_df["future_return"]
-
-# X_test = test_df[
-#     ["ma5", "ma10", "ma20", "ma50", "return_1", "return_3", "return_6", "volatility"]
-# ]
-
-model = LinearRegression()
-model.fit(X_train, y_train)
-
-print("\nTraining Performance")
-print("----------------")
-print("Train R²:", round(model.score(X_train, y_train), 4))
-print("Test  R²:", round(model.score(X_test, y_test), 4))
-
-coef_df = pd.DataFrame({"Feature": X_train.columns, "Coefficient": model.coef_})
-
-print("\nFeature Coefficients")
-print(coef_df.sort_values("Coefficient", key=lambda x: abs(x), ascending=False))
-
-predictions = model.predict(X_test)
-
-mae = mean_absolute_error(y_test, predictions)
-r2 = r2_score(y_test, predictions)
-
-print("\nModel Results")
-print("----------------")
-print("Mean Absolute Error:", round(mae, 4))
-print("R-squared:", round(r2, 4))
-
-results = test_df.copy()
-results["prediction"] = predictions
-
-print("\nSample Predictions")
-print(results[["symbol", "close", "future_return", "prediction"]].head(20))
-
-results["buy_signal"] = results["prediction"] > 0.0004
-
-print("\nBuy Signals")
-print(results[["symbol", "close", "prediction", "buy_signal"]].head(20))
+TARGET = "future_return"
 
 
-plt.figure(figsize=(8, 6))
+def load_data():
+    conn = sqlite3.connect(DATABASE)
 
-plt.scatter(y_test, predictions, alpha=0.4)
+    train_df = pd.read_sql_query(
+        "SELECT * FROM training_examples",
+        conn,
+    )
 
-plt.xlabel("Actual Return")
-plt.ylabel("Predicted Return")
-plt.title("Actual vs Predicted Returns")
+    test_df = pd.read_sql_query(
+        "SELECT * FROM testing_examples",
+        conn,
+    )
 
-plt.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], color="red")
+    conn.close()
 
-plt.show()
-
-
-results = test_df.copy()
-results["prediction"] = predictions
-
-plt.figure(figsize=(12, 6))
-
-plt.plot(results["future_return"].values[:200], label="Actual")
-
-plt.plot(results["prediction"].values[:200], label="Predicted")
-
-plt.legend()
-plt.title("Actual vs Predicted Returns")
-plt.xlabel("Observation")
-plt.ylabel("Return")
-
-plt.show()
+    return train_df, test_df
 
 
-features = X_train.columns
+def evaluate_model(model, X_test, y_test):
+    predictions = model.predict(X_test)
 
-plt.figure(figsize=(8, 5))
+    mae = mean_absolute_error(
+        y_test,
+        predictions,
+    )
 
-plt.bar(features, model.coef_)
+    rmse = np.sqrt(
+        mean_squared_error(
+            y_test,
+            predictions,
+        )
+    )
 
-plt.title("Feature Coefficients")
-plt.ylabel("Coefficient")
+    r2 = r2_score(
+        y_test,
+        predictions,
+    )
 
-plt.show()
+    directional_accuracy = np.mean(np.sign(predictions) == np.sign(y_test))
+
+    correlation = np.corrcoef(
+        predictions,
+        y_test,
+    )[0, 1]
+
+    baseline_predictions = np.zeros(len(y_test))
+
+    baseline_mae = mean_absolute_error(
+        y_test,
+        baseline_predictions,
+    )
+
+    print("\nModel Evaluation")
+    print("----------------------------")
+    print(f"MAE: {mae:.6f}")
+    print(f"RMSE: {rmse:.6f}")
+    print(f"R²: {r2:.6f}")
+    print(f"Directional accuracy: " f"{directional_accuracy:.2%}")
+    print(f"Prediction correlation: {correlation:.6f}")
+    print(f"Zero-return baseline MAE: {baseline_mae:.6f}")
+
+    return predictions
+
+
+def create_charts(y_test, predictions, model):
+    # Actual versus predicted returns
+    plt.figure(figsize=(10, 6))
+
+    plt.scatter(
+        y_test,
+        predictions,
+        alpha=0.4,
+    )
+
+    minimum = min(
+        float(np.min(y_test)),
+        float(np.min(predictions)),
+    )
+
+    maximum = max(
+        float(np.max(y_test)),
+        float(np.max(predictions)),
+    )
+
+    plt.plot(
+        [minimum, maximum],
+        [minimum, maximum],
+        linestyle="--",
+    )
+
+    plt.xlabel("Actual Future Return")
+    plt.ylabel("Predicted Future Return")
+    plt.title("Actual vs. Predicted Returns")
+    plt.tight_layout()
+
+    plt.savefig("actual_vs_predicted.png")
+    plt.close()
+
+    # Standardized feature coefficients
+    coefficients = pd.DataFrame(
+        {
+            "feature": FEATURES,
+            "coefficient": model.coef_,
+        }
+    )
+
+    coefficients = coefficients.sort_values(
+        "coefficient",
+        key=lambda series: series.abs(),
+    )
+
+    plt.figure(figsize=(10, 7))
+
+    plt.barh(
+        coefficients["feature"],
+        coefficients["coefficient"],
+    )
+
+    plt.xlabel("Standardized Coefficient")
+    plt.title("Linear Regression Feature Coefficients")
+    plt.tight_layout()
+
+    plt.savefig("feature_coefficients.png")
+    plt.close()
+
+
+def main():
+    print("Loading training and testing data...")
+
+    train_df, test_df = load_data()
+
+    if train_df.empty or test_df.empty:
+        raise ValueError("Training or testing data is empty.")
+
+    X_train = train_df[FEATURES].astype(float)
+    y_train = train_df[TARGET].astype(float)
+
+    X_test = test_df[FEATURES].astype(float)
+    y_test = test_df[TARGET].astype(float)
+
+    # Fit the scaler only on training data.
+    scaler = StandardScaler()
+
+    X_train_scaled = scaler.fit_transform(X_train)
+
+    X_test_scaled = scaler.transform(X_test)
+
+    print("Training linear regression model...")
+
+    # Ordinary multiple linear regression.
+    model = LinearRegression()
+
+    model.fit(
+        X_train_scaled,
+        y_train,
+    )
+
+    print("Training completed.")
+
+    predictions = evaluate_model(
+        model,
+        X_test_scaled,
+        y_test,
+    )
+
+    print("\nFeature Coefficients")
+    print("----------------------------")
+
+    for feature, coefficient in zip(
+        FEATURES,
+        model.coef_,
+    ):
+        print(f"{feature}: {coefficient:.8f}")
+
+    print(f"\nIntercept: {model.intercept_:.8f}")
+
+    print("\nSaving model...")
+
+    joblib.dump(
+        {
+            "model": model,
+            "scaler": scaler,
+            "features": FEATURES,
+        },
+        MODEL_FILE,
+    )
+
+    print(f"Model saved to {MODEL_FILE}")
+
+    create_charts(
+        y_test,
+        predictions,
+        model,
+    )
+
+    print("Charts saved.")
+    print("Model training completed.")
+
+
+if __name__ == "__main__":
+    main()

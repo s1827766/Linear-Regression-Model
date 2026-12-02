@@ -1,70 +1,254 @@
 import sqlite3
+import numpy as np
 import pandas as pd
 
-conn = sqlite3.connect("model_data.db")
+SOURCE_DB = "model_data.db"
+OUTPUT_DB = "regression_data.db"
 
-df = pd.read_sql_query(
-    """
-    SELECT *
-    FROM stock_data
-    ORDER BY symbol, ts_utc
-""",
-    conn,
-)
+PREDICTION_HORIZON = 3
+TRAIN_SPLIT = 0.80
 
-conn.close()
+FEATURES = [
+    "ma5_ratio",
+    "ma10_ratio",
+    "ma20_ratio",
+    "ma50_ratio",
+    "return_1",
+    "return_2",
+    "return_3",
+    "return_5",
+    "return_6",
+    "return_10",
+    "volatility_5",
+    "volatility_10",
+    "volatility_20",
+    "volume_change",
+    "volume_ratio",
+    "momentum_acceleration",
+]
 
-df["ma5"] = df.groupby("symbol")["close"].transform(lambda x: x.rolling(5).mean())
-df["ma10"] = df.groupby("symbol")["close"].transform(lambda x: x.rolling(10).mean())
-df["ma20"] = df.groupby("symbol")["close"].transform(lambda x: x.rolling(20).mean())
-df["ma50"] = df.groupby("symbol")["close"].transform(lambda x: x.rolling(50).mean())
 
-df["ma5_ratio"] = df["close"] / df["ma5"] - 1
-df["ma10_ratio"] = df["close"] / df["ma10"] - 1
-df["ma20_ratio"] = df["close"] / df["ma20"] - 1
-df["ma50_ratio"] = df["close"] / df["ma50"] - 1
+def load_data():
+    conn = sqlite3.connect(SOURCE_DB)
 
-df["return_1"] = df.groupby("symbol")["close"].pct_change(1)
-df["return_3"] = df.groupby("symbol")["close"].pct_change(3)
-df["return_6"] = df.groupby("symbol")["close"].pct_change(6)
+    df = pd.read_sql_query(
+        """
+        SELECT *
+        FROM stock_data
+        ORDER BY symbol, ts_utc
+        """,
+        conn,
+    )
 
-df["volatility"] = df.groupby("symbol")["close"].transform(
-    lambda x: x.pct_change().rolling(20).std()
-)
+    conn.close()
+    return df
 
-df["volume_change"] = df.groupby("symbol")["volume"].pct_change()
 
-df["future_return"] = df.groupby("symbol")["close"].shift(-3) / df["close"] - 1
+def create_features(df):
+    df = df.copy()
 
-df = df.dropna()
+    required_columns = [
+        "symbol",
+        "ts_utc",
+        "close",
+        "volume",
+    ]
 
-df = df.sort_values("ts_utc")
+    missing = [column for column in required_columns if column not in df.columns]
 
-split_index = int(len(df) * 0.8)
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
 
-train_df = df.iloc[:split_index]
-test_df = df.iloc[split_index:]
+    df["ts_utc"] = pd.to_datetime(
+        df["ts_utc"],
+        errors="coerce",
+        utc=True,
+    )
 
-print("\nDataset Summary")
-print("----------------")
-print("Total rows:", len(df))
-print("Training rows:", len(train_df))
-print("Testing rows:", len(test_df))
+    df["close"] = pd.to_numeric(
+        df["close"],
+        errors="coerce",
+    )
 
-print("\nTraining Sample:")
-print(train_df.head())
+    df["volume"] = pd.to_numeric(
+        df["volume"],
+        errors="coerce",
+    )
 
-print("\nTesting Sample:")
-print(test_df.head())
+    df = df.dropna(
+        subset=[
+            "symbol",
+            "ts_utc",
+            "close",
+            "volume",
+        ]
+    )
 
-output_conn = sqlite3.connect("regression_data.db")
+    df = df.drop_duplicates(
+        subset=["symbol", "ts_utc"],
+        keep="last",
+    )
 
-train_df.to_sql("training_examples", output_conn, if_exists="replace", index=False)
-test_df.to_sql("testing_examples", output_conn, if_exists="replace", index=False)
+    df = df.sort_values(["symbol", "ts_utc"]).reset_index(drop=True)
 
-output_conn.close()
+    groups = df.groupby(
+        "symbol",
+        sort=False,
+    )
 
-print("\nCreated regression_data.db")
-print("Tables:")
-print(" - training_examples")
-print(" - testing_examples")
+    # Moving average ratios
+    for period in [5, 10, 20, 50]:
+        moving_average = groups["close"].transform(
+            lambda series: series.rolling(
+                window=period,
+                min_periods=period,
+            ).mean()
+        )
+
+        df[f"ma{period}_ratio"] = (df["close"] / moving_average) - 1
+
+    # Historical returns
+    for period in [1, 2, 3, 5, 6, 10]:
+        previous_close = groups["close"].shift(period)
+
+        df[f"return_{period}"] = (df["close"] / previous_close) - 1
+
+    # Volatility
+    for period in [5, 10, 20]:
+        df[f"volatility_{period}"] = df.groupby("symbol")["return_1"].transform(
+            lambda series: series.rolling(
+                window=period,
+                min_periods=period,
+            ).std()
+        )
+
+    # Volume features
+    previous_volume = groups["volume"].shift(1)
+
+    df["volume_change"] = (df["volume"] / previous_volume) - 1
+
+    average_volume = df.groupby("symbol")["volume"].transform(
+        lambda series: series.rolling(
+            window=20,
+            min_periods=20,
+        ).mean()
+    )
+
+    df["volume_ratio"] = (df["volume"] / average_volume) - 1
+
+    # Momentum acceleration
+    df["momentum_acceleration"] = df["return_3"] - df["return_6"]
+
+    # Target: return over the next three candles
+    future_close = groups["close"].shift(-PREDICTION_HORIZON)
+
+    df["future_return"] = (future_close / df["close"]) - 1
+
+    df = df.replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
+
+    return df
+
+
+def save_datasets(training_df, testing_df, prediction_df):
+    conn = sqlite3.connect(OUTPUT_DB)
+
+    training_df.to_sql(
+        "training_examples",
+        conn,
+        if_exists="replace",
+        index=False,
+    )
+
+    testing_df.to_sql(
+        "testing_examples",
+        conn,
+        if_exists="replace",
+        index=False,
+    )
+
+    prediction_df.to_sql(
+        "prediction_examples",
+        conn,
+        if_exists="replace",
+        index=False,
+    )
+
+    conn.close()
+
+
+def main():
+    print("Loading stock data...")
+
+    df = load_data()
+
+    if df.empty:
+        raise ValueError("No stock data was found in the source database.")
+
+    print(f"Loaded {len(df)} rows.")
+
+    print("Creating features...")
+
+    df = create_features(df)
+
+    # Prediction data does not require a known future return.
+    prediction_df = df.dropna(subset=FEATURES).copy()
+
+    # Training and testing require a known target.
+    training_df = df.dropna(subset=FEATURES + ["future_return"]).copy()
+
+    if training_df.empty:
+        raise ValueError("No usable training rows were created.")
+
+    # Split chronologically using unique timestamps.
+    timestamps = np.sort(training_df["ts_utc"].unique())
+
+    split_index = int(len(timestamps) * TRAIN_SPLIT)
+
+    split_index = max(1, min(split_index, len(timestamps) - 1))
+
+    split_timestamp = timestamps[split_index]
+
+    train_df = training_df[training_df["ts_utc"] < split_timestamp].copy()
+    test_df = training_df[training_df["ts_utc"] >= split_timestamp].copy()
+
+    train_df = (
+        train_df.sort_values(["symbol", "ts_utc"])
+        .groupby(
+            "symbol",
+            group_keys=False,
+        )
+        .apply(
+            lambda group: (
+                group.iloc[:-PREDICTION_HORIZON]
+                if len(group) > PREDICTION_HORIZON
+                else group.iloc[0:0]
+            )
+        )
+        .reset_index(drop=True)
+    )
+
+    if train_df.empty or test_df.empty:
+        raise ValueError(
+            "Training or testing dataset is empty. " "Collect more stock data."
+        )
+
+    print(f"Training rows: {len(train_df)}")
+    print(f"Testing rows: {len(test_df)}")
+    print(f"Prediction rows: {len(prediction_df)}")
+
+    print("Saving datasets...")
+
+    save_datasets(
+        train_df,
+        test_df,
+        prediction_df,
+    )
+
+    print("Dataset creation completed.")
+
+
+if __name__ == "__main__":
+    main()
