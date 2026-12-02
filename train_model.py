@@ -202,6 +202,73 @@ def main():
         y_test,
     )
 
+    # Additional diagnostics
+    diagnostics = test_df[["symbol", "ts_utc", "close"]].copy()
+
+    diagnostics["actual"] = y_test.to_numpy()
+    diagnostics["predicted"] = predictions
+
+    diagnostics["error"] = diagnostics["actual"] - diagnostics["predicted"]
+
+    diagnostics["absolute_error"] = diagnostics["error"].abs()
+
+    print("\nActual Return Distribution")
+    print("----------------------------")
+    print(
+        diagnostics["actual"].describe(
+            percentiles=[0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99]
+        )
+    )
+
+    print("\nPredicted Return Distribution")
+    print("----------------------------")
+    print(diagnostics["predicted"].describe())
+
+    print("\nPerformance By Symbol")
+    print("----------------------------")
+
+    for symbol, group in diagnostics.groupby("symbol"):
+
+        symbol_mae = mean_absolute_error(
+            group["actual"],
+            group["predicted"],
+        )
+
+        symbol_rmse = np.sqrt(
+            mean_squared_error(
+                group["actual"],
+                group["predicted"],
+            )
+        )
+
+        symbol_direction = np.mean(
+            np.sign(group["actual"]) == np.sign(group["predicted"])
+        )
+
+        print(f"\n{symbol}")
+        print(f"MAE: {symbol_mae:.6f}")
+        print(f"RMSE: {symbol_rmse:.6f}")
+        print(f"Directional accuracy: {symbol_direction:.2%}")
+
+    print("\n10 Largest Prediction Errors")
+    print("----------------------------")
+
+    print(
+        diagnostics.nlargest(
+            10,
+            "absolute_error",
+        )[
+            [
+                "symbol",
+                "ts_utc",
+                "close",
+                "actual",
+                "predicted",
+                "absolute_error",
+            ]
+        ].to_string(index=False)
+    )
+
     print("\nFeature Coefficients")
     print("----------------------------")
 

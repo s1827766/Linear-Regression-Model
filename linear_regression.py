@@ -139,8 +139,24 @@ def create_features(df):
     # Momentum acceleration
     df["momentum_acceleration"] = df["return_3"] - df["return_6"]
 
-    # Target: return over the next three candles
+    # Target: return over the next three consecutive
+    # five-minute observations (15 minutes).
+
     future_close = groups["close"].shift(-PREDICTION_HORIZON)
+
+    future_timestamp = groups["ts_utc"].shift(-PREDICTION_HORIZON)
+
+    df["target_elapsed_minutes"] = (
+        future_timestamp - df["ts_utc"]
+    ).dt.total_seconds() / 60
+
+    # Compare exchange-local dates to prevent overnight
+    # and weekend targets.
+    df["session_date"] = df["ts_utc"].dt.tz_convert("America/New_York").dt.date
+
+    df["future_session_date"] = future_timestamp.dt.tz_convert(
+        "America/New_York"
+    ).dt.date
 
     df["future_return"] = (future_close / df["close"]) - 1
 
@@ -197,7 +213,21 @@ def main():
     prediction_df = df.dropna(subset=FEATURES).copy()
 
     # Training and testing require a known target.
-    training_df = df.dropna(subset=FEATURES + ["future_return"]).copy()
+    training_df = df.dropna(
+        subset=FEATURES
+        + [
+            "future_return",
+            "target_elapsed_minutes",
+            "future_session_date",
+        ]
+    ).copy()
+
+    # Only keep targets exactly 15 minutes ahead
+    # and within the same regular trading date.
+    training_df = training_df[
+        (training_df["target_elapsed_minutes"] == 15)
+        & (training_df["session_date"] == training_df["future_session_date"])
+    ].copy()
 
     if training_df.empty:
         raise ValueError("No usable training rows were created.")
