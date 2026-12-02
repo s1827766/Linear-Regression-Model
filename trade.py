@@ -50,13 +50,12 @@ def load_prediction_data():
 
 
 def create_trading_client():
-    api_key = os.getenv("APCA_API_KEY_ID")
-    secret_key = os.getenv("APCA_API_SECRET_KEY")
+    api_key = os.getenv("API_KEY")
+    secret_key = os.getenv("SECRET_KEY")
 
     if not api_key or not secret_key:
         raise ValueError(
-            "Missing Alpaca API credentials. "
-            "Set APCA_API_KEY_ID and APCA_API_SECRET_KEY."
+            "Missing Alpaca API credentials. " "Set API_KEY and SECRET_KEY."
         )
 
     return TradingClient(
