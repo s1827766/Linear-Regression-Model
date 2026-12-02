@@ -42,7 +42,7 @@ jobs:
 
       - name: Execute paper trades
         env:
-          APCA_API_KEY_ID: ${{ secrets.API_KEY }}
+          API_KEY: ${{ secrets.API_KEY }}
           APCA_API_SECRET_KEY: ${{ secrets.SECRET_KEY }}
         run: |
           python trade.py
