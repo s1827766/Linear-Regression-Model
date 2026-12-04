@@ -1,5 +1,8 @@
+"""Generate daily signals and submit Alpaca paper orders only."""
+
 import os
 import sqlite3
+import hashlib
 import joblib
 import pandas as pd
 
@@ -9,251 +12,108 @@ from alpaca.trading.enums import OrderSide, TimeInForce
 
 DATABASE = "regression_data.db"
 MODEL_FILE = "linear_regression_model.joblib"
+PAPER_TRADING = True  # Deliberately hard-coded: this project cannot submit live orders.
 
-BUY_THRESHOLD = 0.0004
-SELL_THRESHOLD = -0.0004
-
+BUY_THRESHOLD = 0.00020
+SELL_THRESHOLD = -0.00020
 MAX_POSITION_PERCENT = 0.05
-MAX_POSITIONS = 10
+MAX_POSITIONS = 5
+MAX_TOTAL_EXPOSURE_PERCENT = MAX_POSITION_PERCENT * MAX_POSITIONS
 
-PAPER_TRADING = True
+
+def get_client():
+    key, secret = os.getenv("API_KEY"), os.getenv("SECRET_KEY")
+    if not key or not secret:
+        raise RuntimeError("Set API_KEY and SECRET_KEY environment variables.")
+    return TradingClient(key, secret, paper=PAPER_TRADING)
 
 
-def load_model():
+def main():
     if not os.path.exists(MODEL_FILE):
-        raise FileNotFoundError(f"Model file not found: {MODEL_FILE}")
+        raise FileNotFoundError(f"Missing {MODEL_FILE}; run train_model.py first.")
+    saved = joblib.load(MODEL_FILE)
+    if saved.get("horizon") != "next_session_open_to_close":
+        raise RuntimeError("Model horizon mismatch. Retrain using the daily pipeline.")
+    model, scaler, features = saved["model"], saved["scaler"], saved["features"]
 
-    saved_data = joblib.load(MODEL_FILE)
-
-    return (
-        saved_data["model"],
-        saved_data["scaler"],
-        saved_data["features"],
-    )
-
-
-def load_prediction_data():
-    conn = sqlite3.connect(DATABASE)
-
-    df = pd.read_sql_query(
-        """
-        SELECT *
-        FROM prediction_examples
-        ORDER BY symbol, ts_utc
-        """,
-        conn,
-    )
-
-    conn.close()
-
-    return df
-
-
-def create_trading_client():
-    api_key = os.getenv("API_KEY")
-    secret_key = os.getenv("SECRET_KEY")
-
-    if not api_key or not secret_key:
-        raise ValueError(
-            "Missing Alpaca API credentials. " "Set API_KEY and SECRET_KEY."
-        )
-
-    return TradingClient(
-        api_key,
-        secret_key,
-        paper=PAPER_TRADING,
-    )
-
-
-def get_latest_predictions(
-    df,
-    model,
-    scaler,
-    features,
-):
+    with sqlite3.connect(DATABASE) as conn:
+        df = pd.read_sql_query("SELECT * FROM prediction_examples", conn)
     if df.empty:
-        raise ValueError("Prediction dataset is empty.")
+        raise RuntimeError("No prediction rows. Run linear_regression.py first.")
+    df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True, errors="coerce")
+    df = df.dropna(subset=features + ["close", "ts_utc"])
+    latest = df.sort_values("ts_utc").groupby("symbol", as_index=False).tail(1).copy()
+    latest["prediction"] = model.predict(scaler.transform(latest[features].astype(float)))
+    latest = latest.sort_values("prediction", ascending=False)
 
-    df = df.copy()
-
-    df["ts_utc"] = pd.to_datetime(
-        df["ts_utc"],
-        errors="coerce",
-        utc=True,
-    )
-
-    df = df.dropna(subset=features)
-
-    latest_rows = df.sort_values("ts_utc").groupby("symbol").tail(1).copy()
-
-    if latest_rows.empty:
-        raise ValueError("No symbols have valid prediction features.")
-
-    X = latest_rows[features].astype(float)
-
-    X_scaled = scaler.transform(X)
-
-    latest_rows["prediction"] = model.predict(X_scaled)
-
-    return latest_rows.sort_values(
-        "prediction",
-        ascending=False,
-    )
-
-
-def submit_market_order(
-    trading_client,
-    symbol,
-    quantity,
-    side,
-):
-    if quantity <= 0:
-        return None
-
-    order = MarketOrderRequest(
-        symbol=symbol,
-        qty=quantity,
-        side=side,
-        time_in_force=TimeInForce.DAY,
-    )
-
-    return trading_client.submit_order(order_data=order)
-
-
-def trade():
-    print("Loading saved model...")
-
-    model, scaler, features = load_model()
-
-    print("Loading prediction data...")
-
-    df = load_prediction_data()
-
-    predictions = get_latest_predictions(
-        df,
-        model,
-        scaler,
-        features,
-    )
-
-    trading_client = create_trading_client()
-
-    account = trading_client.get_account()
-
+    client = get_client()
+    account = client.get_account()
     equity = float(account.equity)
     buying_power = float(account.buying_power)
+    positions = {p.symbol: p for p in client.get_all_positions()}
+    open_orders = client.get_orders()
+    pending_symbols = {
+        o.symbol for o in open_orders
+        if str(getattr(o.status, "value", o.status)).lower()
+        in {"new", "accepted", "pending_new", "partially_filled", "held"}
+    }
 
-    maximum_position_value = equity * MAX_POSITION_PERCENT
+    print("\nPAPER ACCOUNT")
+    print(f"Equity: ${equity:,.2f} | Buying power: ${buying_power:,.2f}")
+    print(f"Positions: {len(positions)}/{MAX_POSITIONS} | Per-position cap: {MAX_POSITION_PERCENT:.0%}")
+    print("\nDaily next-session open-to-close predictions:")
+    print(latest[["symbol", "session_date", "close", "prediction"]].to_string(index=False, formatters={"close": "${:,.2f}".format, "prediction": "{:+.5%}".format}))
 
-    print("\nAccount Information")
-    print("----------------------------")
-    print(f"Equity: ${equity:,.2f}")
-    print(f"Buying power: ${buying_power:,.2f}")
-    print(f"Maximum position value: " f"${maximum_position_value:,.2f}")
-
-    positions = trading_client.get_all_positions()
-
-    existing_positions = {position.symbol: position for position in positions}
-
-    print(f"\nExisting positions: " f"{len(existing_positions)}")
-
-    # Sell positions when their prediction falls below
-    # the configured sell threshold.
-    for symbol, position in list(existing_positions.items()):
-        matching = predictions[predictions["symbol"] == symbol]
-
-        if matching.empty:
+    # First process exits. Never short: sell only shares already held.
+    for symbol, position in list(positions.items()):
+        match = latest[latest.symbol == symbol]
+        if match.empty or symbol in pending_symbols:
             continue
-
-        prediction = float(matching.iloc[0]["prediction"])
-
-        print(f"\n{symbol}: prediction={prediction:.6f}")
-
-        if prediction < SELL_THRESHOLD:
+        prediction = float(match.iloc[0].prediction)
+        if prediction <= SELL_THRESHOLD and float(position.qty) > 0:
             try:
-                quantity = abs(float(position.qty))
+                order = MarketOrderRequest(symbol=symbol, qty=abs(float(position.qty)),
+                                           side=OrderSide.SELL, time_in_force=TimeInForce.DAY)
+                client.submit_order(order_data=order)
+                print(f"SELL queued: {symbol}, qty={position.qty}, prediction={prediction:+.5%}")
+            except Exception as exc:
+                print(f"SELL failed for {symbol}: {exc}")
 
-                print(f"Selling {quantity} shares of {symbol}")
+    # Refresh account positions; a sell queued after the close may not yet fill,
+    # so positions still held count against capacity for this run.
+    positions = {p.symbol: p for p in client.get_all_positions()}
+    available_slots = max(0, MAX_POSITIONS - len(positions))
+    per_position_budget = equity * MAX_POSITION_PERCENT
+    total_exposure_cap = equity * MAX_TOTAL_EXPOSURE_PERCENT
+    current_exposure = sum(abs(float(p.market_value)) for p in positions.values())
 
-                submit_market_order(
-                    trading_client,
-                    symbol,
-                    quantity,
-                    OrderSide.SELL,
-                )
-
-            except Exception as error:
-                print(f"Could not sell {symbol}: {error}")
-
-    # Refresh positions after sell orders have been submitted.
-    positions = trading_client.get_all_positions()
-
-    existing_positions = {position.symbol: position for position in positions}
-
-    # Determine how many additional positions can be opened.
-    available_slots = max(
-        0,
-        MAX_POSITIONS - len(existing_positions),
-    )
-
-    if available_slots == 0:
-        print("\nMaximum number of positions reached.")
-        return
-
-    print(f"\nAvailable position slots: {available_slots}")
-
-    # Buy symbols with predictions above the buy threshold.
-    for _, row in predictions.iterrows():
+    for _, row in latest.iterrows():
         if available_slots <= 0:
             break
-
-        symbol = row["symbol"]
-        prediction = float(row["prediction"])
-        price = float(row["close"])
-
-        if prediction <= BUY_THRESHOLD:
+        symbol = row.symbol
+        prediction = float(row.prediction)
+        if prediction <= BUY_THRESHOLD or symbol in positions or symbol in pending_symbols:
             continue
-
-        if symbol in existing_positions:
-            continue
-
+        price = float(row.close)
         if price <= 0:
             continue
-
-        position_value = min(
-            maximum_position_value,
-            buying_power,
-        )
-
-        quantity = int(position_value // price)
-
-        if quantity <= 0:
+        remaining_exposure = max(0.0, total_exposure_cap - current_exposure)
+        notional = min(per_position_budget, buying_power, remaining_exposure)
+        if notional < 1:
             continue
-
-        estimated_cost = quantity * price
-
-        print(f"\nBuy signal: {symbol}")
-        print(f"Prediction: {prediction:.6f}")
-        print(f"Price: ${price:.2f}")
-        print(f"Quantity: {quantity}")
-        print(f"Estimated cost: ${estimated_cost:,.2f}")
-
         try:
-            submit_market_order(
-                trading_client,
-                symbol,
-                quantity,
-                OrderSide.BUY,
-            )
-
-            buying_power -= estimated_cost
+            order = MarketOrderRequest(symbol=symbol, notional=round(notional, 2),
+                                       side=OrderSide.BUY, time_in_force=TimeInForce.DAY)
+            client.submit_order(order_data=order)
+            print(f"BUY queued: {symbol}, notional=${notional:,.2f}, prediction={prediction:+.5%}")
+            buying_power -= notional
+            current_exposure += notional
             available_slots -= 1
+        except Exception as exc:
+            print(f"BUY failed for {symbol}: {exc}")
 
-        except Exception as error:
-            print(f"Could not buy {symbol}: {error}")
-
-    print("\nTrading process completed.")
+    print("\nPaper trading run completed. Orders submitted after the close are queued for the next eligible session by Alpaca.")
 
 
 if __name__ == "__main__":
-    trade()
+    main()
